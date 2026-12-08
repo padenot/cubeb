@@ -1,7 +1,10 @@
 #include "cubeb/cubeb.h"
 #include "gtest/gtest.h"
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <stdlib.h>
+#include <string.h>
 // #define ENABLE_NORMAL_LOG
 // #define ENABLE_VERBOSE_LOG
 #include "common.h"
@@ -40,5 +43,85 @@ TEST(cubeb, latency)
   ASSERT_TRUE(r == CUBEB_OK || r == CUBEB_ERROR_NOT_SUPPORTED);
   if (r == CUBEB_OK) {
     ASSERT_GT(latency_frames, 0u);
+  }
+}
+
+static long
+data_cb_silence(cubeb_stream * /*stream*/, void * user,
+                const void * /*inputbuffer*/, void * outputbuffer, long nframes)
+{
+  std::atomic<long> * frames = static_cast<std::atomic<long> *>(user);
+  memset(outputbuffer, 0, nframes * sizeof(float));
+  *frames += nframes;
+  return nframes;
+}
+
+static void
+state_cb_noop(cubeb_stream * /*stream*/, void * /*user*/, cubeb_state /*state*/)
+{
+}
+
+// Opening an output stream at a device's default rate and lowest latency
+// selects IAudioClient3 on WASAPI, when the device supports a minimum period
+// lower than the default one. Check that such streams run, on every output
+// device.
+TEST(cubeb, latency_lo_output_stream)
+{
+  cubeb * ctx = NULL;
+  int r = common_init(&ctx, "Cubeb latency_lo test");
+  ASSERT_EQ(r, CUBEB_OK);
+
+  std::unique_ptr<cubeb, decltype(&cubeb_destroy)> cleanup_cubeb_at_exit(
+      ctx, cubeb_destroy);
+
+  // IAudioClient3 is specific to the WASAPI backend.
+  if (strcmp(cubeb_get_backend_id(ctx), "wasapi") != 0) {
+    return;
+  }
+
+  cubeb_device_collection collection;
+  r = cubeb_enumerate_devices(ctx, CUBEB_DEVICE_TYPE_OUTPUT, &collection);
+  ASSERT_EQ(r, CUBEB_OK);
+  std::unique_ptr<cubeb_device_collection,
+                  std::function<void(cubeb_device_collection *)>>
+      cleanup_collection_at_exit(&collection,
+                                 [ctx](cubeb_device_collection * c) {
+                                   cubeb_device_collection_destroy(ctx, c);
+                                 });
+
+  for (size_t i = 0; i < collection.count; i++) {
+    const cubeb_device_info & device = collection.device[i];
+    if (device.state != CUBEB_DEVICE_STATE_ENABLED) {
+      continue;
+    }
+    fprintf(stderr, "%s: rate=%u latency_lo=%u latency_hi=%u\n",
+            device.friendly_name, device.default_rate, device.latency_lo,
+            device.latency_hi);
+    ASSERT_GT(device.latency_lo, 0u);
+
+    cubeb_stream_params params = {CUBEB_SAMPLE_FLOAT32NE,
+                                  device.default_rate,
+                                  1,
+                                  CUBEB_LAYOUT_MONO,
+                                  CUBEB_STREAM_PREF_NONE,
+                                  CUBEB_INPUT_PROCESSING_PARAM_NONE};
+    std::atomic<long> frames{0};
+    cubeb_stream * stream = nullptr;
+    r = cubeb_stream_init(ctx, &stream, "Cubeb latency_lo", NULL, NULL,
+                          device.devid, &params, device.latency_lo,
+                          data_cb_silence, state_cb_noop, &frames);
+    ASSERT_EQ(r, CUBEB_OK);
+    std::unique_ptr<cubeb_stream, decltype(&cubeb_stream_destroy)>
+        cleanup_stream_at_exit(stream, cubeb_stream_destroy);
+
+    ASSERT_EQ(cubeb_stream_start(stream), CUBEB_OK);
+    delay(500);
+    ASSERT_EQ(cubeb_stream_stop(stream), CUBEB_OK);
+
+    uint32_t latency = 0;
+    if (cubeb_stream_get_latency(stream, &latency) == CUBEB_OK) {
+      fprintf(stderr, "  stream latency: %u frames\n", latency);
+    }
+    ASSERT_GT(frames.load(), 0);
   }
 }

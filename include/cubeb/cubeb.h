@@ -425,7 +425,10 @@ typedef struct {
   uint32_t max_rate;     /**< Maximum sample rate supported. */
   uint32_t min_rate;     /**< Minimum sample rate supported. */
 
-  uint32_t latency_lo; /**< Lowest possible latency in frames. */
+  uint32_t latency_lo; /**< Lowest possible latency in frames. On Windows,
+                            output streams opened at default_rate with this
+                            latency use a lower-latency shared mode
+                            (IAudioClient3). */
   uint32_t latency_hi; /**< Higest possible latency in frames. */
 } cubeb_device_info;
 
