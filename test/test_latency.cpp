@@ -5,9 +5,15 @@
 #include <memory>
 #include <stdlib.h>
 #include <string.h>
+#include <string>
 // #define ENABLE_NORMAL_LOG
 // #define ENABLE_VERBOSE_LOG
 #include "common.h"
+#ifdef _WIN32
+#include <audioclient.h>
+#include <mmdeviceapi.h>
+#include <wrl/client.h>
+#endif
 
 TEST(cubeb, latency)
 {
@@ -61,11 +67,53 @@ state_cb_noop(cubeb_stream * /*stream*/, void * /*user*/, cubeb_state /*state*/)
 {
 }
 
-// Opening an output stream at a device's default rate and lowest latency
-// selects IAudioClient3 on WASAPI, when the device supports a minimum period
-// lower than the default one. Check that such streams run, on every output
-// device.
-TEST(cubeb, latency_lo_output_stream)
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+static Microsoft::WRL::ComPtr<IAudioClient3>
+lock_engine_period(cubeb_devid device_id)
+{
+  using Microsoft::WRL::ComPtr;
+  auto id = static_cast<const char *>(device_id);
+  int id_length = MultiByteToWideChar(CP_UTF8, 0, id, -1, nullptr, 0);
+  if (!id_length) {
+    return {};
+  }
+  std::wstring wide_id(id_length, L'\0');
+  if (!MultiByteToWideChar(CP_UTF8, 0, id, -1, &wide_id[0], id_length)) {
+    return {};
+  }
+
+  ComPtr<IMMDeviceEnumerator> enumerator;
+  ComPtr<IMMDevice> endpoint;
+  ComPtr<IAudioClient3> client;
+  WAVEFORMATEX * format = nullptr;
+  if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                              CLSCTX_INPROC_SERVER,
+                              IID_PPV_ARGS(enumerator.GetAddressOf()))) ||
+      FAILED(enumerator->GetDevice(wide_id.c_str(), endpoint.GetAddressOf())) ||
+      FAILED(endpoint->Activate(
+          __uuidof(IAudioClient3), CLSCTX_INPROC_SERVER, nullptr,
+          reinterpret_cast<void **>(client.GetAddressOf()))) ||
+      FAILED(client->GetMixFormat(&format))) {
+    return {};
+  }
+  std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> mix(format,
+                                                              CoTaskMemFree);
+  UINT32 default_period, fundamental_period, min_period, max_period;
+  if (FAILED(client->GetSharedModeEnginePeriod(mix.get(), &default_period,
+                                               &fundamental_period, &min_period,
+                                               &max_period)) ||
+      min_period >= default_period ||
+      FAILED(client->InitializeSharedAudioStream(
+          0, min_period + fundamental_period, mix.get(), nullptr)) ||
+      FAILED(client->Start())) {
+    return {};
+  }
+  return client;
+}
+#endif
+
+static void
+test_wasapi_output_streams(cubeb_stream_prefs prefs, bool lock_period = false)
 {
   cubeb * ctx = NULL;
   int r = common_init(&ctx, "Cubeb latency_lo test");
@@ -94,21 +142,36 @@ TEST(cubeb, latency_lo_output_stream)
     if (device.state != CUBEB_DEVICE_STATE_ENABLED) {
       continue;
     }
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+    Microsoft::WRL::ComPtr<IAudioClient3> locking_client;
+    if (lock_period) {
+      locking_client = lock_engine_period(device.devid);
+      if (!locking_client) {
+        continue;
+      }
+    }
+#endif
+    SCOPED_TRACE(device.friendly_name);
     fprintf(stderr, "%s: rate=%u latency_lo=%u latency_hi=%u\n",
             device.friendly_name, device.default_rate, device.latency_lo,
             device.latency_hi);
-    ASSERT_GT(device.latency_lo, 0u);
+    // The opt-in must work with a default-period request. A minimum-period
+    // request without the opt-in must use legacy initialization.
+    uint32_t latency_frames = prefs == CUBEB_STREAM_PREF_LOW_LATENCY
+                                  ? device.latency_hi
+                                  : device.latency_lo;
+    ASSERT_GT(latency_frames, 0u);
 
     cubeb_stream_params params = {CUBEB_SAMPLE_FLOAT32NE,
                                   device.default_rate,
                                   1,
                                   CUBEB_LAYOUT_MONO,
-                                  CUBEB_STREAM_PREF_NONE,
+                                  prefs,
                                   CUBEB_INPUT_PROCESSING_PARAM_NONE};
     std::atomic<long> frames{0};
     cubeb_stream * stream = nullptr;
-    r = cubeb_stream_init(ctx, &stream, "Cubeb latency_lo", NULL, NULL,
-                          device.devid, &params, device.latency_lo,
+    r = cubeb_stream_init(ctx, &stream, "Cubeb latency", NULL, NULL,
+                          device.devid, &params, latency_frames,
                           data_cb_silence, state_cb_noop, &frames);
     ASSERT_EQ(r, CUBEB_OK);
     std::unique_ptr<cubeb_stream, decltype(&cubeb_stream_destroy)>
@@ -123,5 +186,28 @@ TEST(cubeb, latency_lo_output_stream)
       fprintf(stderr, "  stream latency: %u frames\n", latency);
     }
     ASSERT_GT(frames.load(), 0);
+    if (lock_period) {
+      return;
+    }
+  }
+  if (lock_period) {
+    GTEST_SKIP() << "Requires an output device with a lockable engine period";
   }
 }
+
+TEST(cubeb, latency_without_opt_in)
+{
+  test_wasapi_output_streams(CUBEB_STREAM_PREF_NONE);
+}
+
+TEST(cubeb, latency_with_opt_in)
+{
+  test_wasapi_output_streams(CUBEB_STREAM_PREF_LOW_LATENCY);
+}
+
+#ifdef __IAudioClient3_INTERFACE_DEFINED__
+TEST(cubeb, latency_with_locked_period)
+{
+  test_wasapi_output_streams(CUBEB_STREAM_PREF_LOW_LATENCY, true);
+}
+#endif

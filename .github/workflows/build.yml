@@ -151,8 +151,14 @@ jobs:
     - name: Test
       shell: bash
       run: |
-        (cd build && ctest -V -C Release -R '^latency$') 2>&1 | tee latency.log
-        grep "initialized with IAudioClient3" latency.log
+        GTEST_FILTER=cubeb.latency_with_opt_in ctest --test-dir build -V -C Release -R '^latency$' 2>&1 | tee opt-in.log
+        grep "initialized with IAudioClient3" opt-in.log
+        GTEST_FILTER=cubeb.latency_without_opt_in ctest --test-dir build -V -C Release -R '^latency$' 2>&1 | tee default.log
+        if grep "initialized with IAudioClient3" default.log; then
+          exit 1
+        fi
+        GTEST_FILTER=cubeb.latency_with_locked_period ctest --test-dir build -V -C Release -R '^latency$' 2>&1 | tee locked.log
+        grep -i "IAudioClient3 initialization failed: 88890028" locked.log
 
   build-android:
     runs-on: ubuntu-24.04

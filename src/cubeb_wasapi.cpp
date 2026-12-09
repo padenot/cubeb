@@ -49,7 +49,7 @@
 #ifndef __IAudioClient3_INTERFACE_DEFINED__
 #define __IAudioClient3_INTERFACE_DEFINED__
 MIDL_INTERFACE("7ED4EE07-8E67-4CD4-8C1A-2B7A5987AD42")
-IAudioClient3 : public IAudioClient
+IAudioClient3 : public IAudioClient2
 {
 public:
   virtual HRESULT STDMETHODCALLTYPE GetSharedModeEnginePeriod(
@@ -999,15 +999,6 @@ REFERENCE_TIME
 frames_to_hns(uint32_t rate, uint32_t frames)
 {
   return std::ceil(frames * 10000000.0 / rate);
-}
-
-/* Convert an IAudioClient3 engine period, in frames at the mix rate, to frames
-   at `rate`. This is how the minimum period is reported as latency_lo, and how
-   a stream's latency is compared to it. */
-uint32_t
-engine_period_to_frames(uint32_t rate, uint32_t mix_rate, uint32_t period)
-{
-  return hns_to_frames(rate, frames_to_hns(mix_rate, period));
 }
 
 /* This returns the size of a frame in the stream, before the eventual upmix
@@ -1960,9 +1951,8 @@ wasapi_get_min_latency(cubeb * ctx, cubeb_stream_params params,
   LOG("default device period: %I64d, minimum device period: %I64d",
       default_period, minimum_period);
 
-  // minimum_period only applies to exclusive mode. Lower shared-mode latencies
-  // are available with IAudioClient3, by requesting the device's latency_lo
-  // (see initialize_iaudioclient3).
+  // minimum_period only applies to exclusive mode. A lower shared-mode period
+  // can be requested with CUBEB_STREAM_PREF_LOW_LATENCY.
   *latency_frames = hns_to_frames(params.rate, default_period);
 
   LOG("Minimum latency in frames: %u", *latency_frames);
@@ -2124,7 +2114,7 @@ handle_channel_layout(cubeb_stream * stm, EDataFlow direction,
   }
 }
 
-static int
+static void
 initialize_iaudioclient2(com_ptr<IAudioClient> & audio_client,
                          AudioClient2Option option)
 {
@@ -2133,7 +2123,7 @@ initialize_iaudioclient2(com_ptr<IAudioClient> & audio_client,
   if (!audio_client2) {
     LOG("Could not get IAudioClient2 interface, not setting "
         "AUDCLNT_STREAMOPTIONS_RAW.");
-    return CUBEB_OK;
+    return;
   }
   AudioClientProperties properties = {};
   properties.cbSize = sizeof(AudioClientProperties);
@@ -2147,68 +2137,40 @@ initialize_iaudioclient2(com_ptr<IAudioClient> & audio_client,
 #endif
   HRESULT hr = audio_client2->SetClientProperties(&properties);
   if (FAILED(hr)) {
-    LOG("IAudioClient2::SetClientProperties error: %lx", GetLastError());
-    return CUBEB_ERROR;
+    LOG("IAudioClient2::SetClientProperties error: %lx", hr);
   }
-  return CUBEB_OK;
 }
 
-/* Initialize a shared-mode render stream with IAudioClient3 when the requested
-   latency is the minimum engine period (reported as latency_lo for render
-   devices), and that minimum is lower than the default period. While such a
-   stream runs, the audio engine runs at that period for every stream on the
-   endpoint. This follows what Chromium does. Anything else, including a
-   failure here, uses IAudioClient::Initialize. */
-static bool
-initialize_iaudioclient3(com_ptr<IAudioClient> & audio_client,
-                         const com_heap_ptr<WAVEFORMATEX> & mix_format,
-                         DWORD flags, EDataFlow direction, uint32_t stream_rate,
-                         uint32_t latency_frames)
+// S_FALSE means initialization was skipped, so the client can be reused.
+static HRESULT
+try_initialize_iaudioclient3(IAudioClient * audio_client,
+                             const WAVEFORMATEX * mix_format, DWORD flags)
 {
-  // Some people have reported glitches with capture streams:
-  // http://blog.nirbheek.in/2018/03/low-latency-audio-on-windows-with.html
-  if (direction == eCapture) {
-    return false;
-  }
-
   com_ptr<IAudioClient3> audio_client3;
   audio_client->QueryInterface<IAudioClient3>(audio_client3.receive());
   if (!audio_client3) {
     LOG("Could not get IAudioClient3 interface");
-    return false;
+    return S_FALSE;
   }
 
   uint32_t default_period = 0, fundamental_period = 0, min_period = 0,
            max_period = 0;
   HRESULT hr = audio_client3->GetSharedModeEnginePeriod(
-      mix_format.get(), &default_period, &fundamental_period, &min_period,
+      mix_format, &default_period, &fundamental_period, &min_period,
       &max_period);
   if (FAILED(hr)) {
     LOG("Could not get shared mode engine period: error: %lx", hr);
-    return false;
+    return S_FALSE;
   }
   LOG("Shared mode engine period: default=%u fundamental=%u min=%u max=%u",
       default_period, fundamental_period, min_period, max_period);
 
-  if (min_period == default_period ||
-      latency_frames != engine_period_to_frames(stream_rate,
-                                                mix_format->nSamplesPerSec,
-                                                min_period)) {
-    LOG("Requested latency %u is not the minimum engine period, not using "
-        "IAudioClient3",
-        latency_frames);
-    return false;
+  if (min_period >= default_period) {
+    return S_FALSE;
   }
 
-  hr = audio_client3->InitializeSharedAudioStream(flags, min_period,
-                                                  mix_format.get(), NULL);
-  if (FAILED(hr)) {
-    LOG("Could not initialize shared stream with IAudioClient3: error: %lx",
-        hr);
-    return false;
-  }
-
-  return true;
+  return audio_client3->InitializeSharedAudioStream(flags, min_period,
+                                                    mix_format, NULL);
 }
 
 template <typename T>
@@ -2404,12 +2366,9 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
     }
   }
 
-  if (stream_params->prefs & CUBEB_STREAM_PREF_RAW) {
-    if (initialize_iaudioclient2(audio_client, CUBEB_AUDIO_CLIENT2_RAW) !=
-        CUBEB_OK) {
-      LOG("Can't initialize an IAudioClient2, error: %lx", GetLastError());
-      // This is not fatal.
-    }
+  bool raw = stream_params->prefs & CUBEB_STREAM_PREF_RAW;
+  if (raw) {
+    initialize_iaudioclient2(audio_client, CUBEB_AUDIO_CLIENT2_RAW);
   } else if (direction == eCapture &&
              (stream_params->prefs & CUBEB_STREAM_PREF_VOICE) &&
              stream_params->input_params != CUBEB_INPUT_PROCESSING_PARAM_NONE) {
@@ -2418,11 +2377,7 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
          CUBEB_INPUT_PROCESSING_PARAM_NOISE_SUPPRESSION |
          CUBEB_INPUT_PROCESSING_PARAM_AUTOMATIC_GAIN_CONTROL |
          CUBEB_INPUT_PROCESSING_PARAM_VOICE_ISOLATION)) {
-      if (initialize_iaudioclient2(audio_client, CUBEB_AUDIO_CLIENT2_VOICE) !=
-          CUBEB_OK) {
-        LOG("Can't initialize an IAudioClient2, error: %lx", GetLastError());
-        // This is not fatal.
-      }
+      initialize_iaudioclient2(audio_client, CUBEB_AUDIO_CLIENT2_VOICE);
     } else {
       LOG("Invalid combination of input processing params %#x",
           stream_params->input_params);
@@ -2431,11 +2386,31 @@ setup_wasapi_stream_one_side(cubeb_stream * stm,
   }
 
   log_wave_format(stm, direction, "Initialize", mix_format.get());
-  if (initialize_iaudioclient3(audio_client, mix_format, flags, direction,
-                               stream_params->rate, stm->latency)) {
+  hr = S_FALSE;
+  if (direction == eRender && !has_input(stm) &&
+      (stream_params->prefs & CUBEB_STREAM_PREF_LOW_LATENCY)) {
+    hr = try_initialize_iaudioclient3(audio_client.get(), mix_format.get(),
+                                      flags);
+  }
+  if (hr == S_OK) {
     LOG("(%p) %s initialized with IAudioClient3", stm, DIRECTION_NAME);
-    hr = S_OK;
   } else {
+    if (FAILED(hr)) {
+      LOG("(%p) IAudioClient3 initialization failed: %lx. Retrying with "
+          "IAudioClient",
+          stm, hr);
+      // A failed initialization can leave the client unusable for retries.
+      audio_client = nullptr;
+      hr = device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER, NULL,
+                            audio_client.receive_vpp());
+      if (FAILED(hr)) {
+        LOG("(%p) Could not reactivate the render client: %lx", stm, hr);
+        return CUBEB_ERROR;
+      }
+      if (raw) {
+        initialize_iaudioclient2(audio_client, CUBEB_AUDIO_CLIENT2_RAW);
+      }
+    }
     hr = audio_client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, latency_hns,
                                   0, mix_format.get(), NULL);
   }
@@ -3480,9 +3455,7 @@ wasapi_create_device(cubeb * ctx, cubeb_device_info & ret,
     ret.latency_hi = 0;
   }
 
-  // For render devices, report the minimum shared-mode engine period as
-  // latency_lo. Requesting this latency opens the stream with IAudioClient3
-  // (see initialize_iaudioclient3).
+  // For render devices, report the minimum shared-mode engine period.
   com_ptr<IAudioClient3> client3;
   WAVEFORMATEX * mix_tmp = nullptr;
   if (flow == eRender && client &&
@@ -3493,8 +3466,9 @@ wasapi_create_device(cubeb * ctx, cubeb_device_info & ret,
     if (SUCCEEDED(client3->GetSharedModeEnginePeriod(
             mix_format.get(), &default_period, &fundamental_period,
             &shared_min_period, &max_period))) {
-      ret.latency_lo = engine_period_to_frames(
-          ret.default_rate, mix_format->nSamplesPerSec, shared_min_period);
+      ret.latency_lo = hns_to_frames(
+          ret.default_rate,
+          frames_to_hns(mix_format->nSamplesPerSec, shared_min_period));
     }
   }
 

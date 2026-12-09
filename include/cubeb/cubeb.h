@@ -271,9 +271,15 @@ typedef enum {
                                                    connect ports.  Only affects
                                                    the jack backend. */
   CUBEB_STREAM_PREF_NEGOTIATE_LAYOUT =
-      0x40 /**< Windows only. For output streams, ask the audio engine to
+      0x40, /**< Windows only. For output streams, ask the audio engine to
                 accept the stream's channel layout instead of mixing to the
                 engine's own layout. */
+  CUBEB_STREAM_PREF_LOW_LATENCY =
+      0x80 /**< WASAPI output-only streams. Try the endpoint's minimum
+                shared-mode engine period when it is below the default.
+                This can affect other streams on the endpoint. Use the
+                requested stream latency if the minimum period is unavailable.
+            */
 } cubeb_stream_prefs;
 
 /**
@@ -425,10 +431,7 @@ typedef struct {
   uint32_t max_rate;     /**< Maximum sample rate supported. */
   uint32_t min_rate;     /**< Minimum sample rate supported. */
 
-  uint32_t latency_lo; /**< Lowest possible latency in frames. On Windows,
-                            output streams opened at default_rate with this
-                            latency use a lower-latency shared mode
-                            (IAudioClient3). */
+  uint32_t latency_lo; /**< Lowest possible latency in frames. */
   uint32_t latency_hi; /**< Higest possible latency in frames. */
 } cubeb_device_info;
 
