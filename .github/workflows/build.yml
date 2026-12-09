@@ -142,7 +142,8 @@ jobs:
 
     - name: Configure CMake
       shell: bash
-      run: CXXFLAGS=-DENABLE_NORMAL_LOG cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      run: |
+        CXXFLAGS="-DENABLE_NORMAL_LOG -DCUBEB_TEST_INVALID_IAUDIOCLIENT3_PERIOD" cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 
     - name: Build
       shell: bash
@@ -157,8 +158,8 @@ jobs:
         if grep "initialized with IAudioClient3" default.log; then
           exit 1
         fi
-        GTEST_FILTER=cubeb.latency_with_locked_period ctest --test-dir build -V -C Release -R '^latency$' 2>&1 | tee locked.log
-        grep -i "IAudioClient3 initialization failed: 88890028" locked.log
+        CUBEB_TEST_INVALID_IAUDIOCLIENT3_PERIOD=1 GTEST_FILTER=cubeb.latency_with_opt_in ctest --test-dir build -V -C Release -R '^latency$' 2>&1 | tee fallback.log
+        grep "IAudioClient3 initialization failed" fallback.log
 
   build-android:
     runs-on: ubuntu-24.04

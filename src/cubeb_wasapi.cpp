@@ -2169,6 +2169,11 @@ try_initialize_iaudioclient3(IAudioClient * audio_client,
     return S_FALSE;
   }
 
+#ifdef CUBEB_TEST_INVALID_IAUDIOCLIENT3_PERIOD
+  if (getenv("CUBEB_TEST_INVALID_IAUDIOCLIENT3_PERIOD")) {
+    --min_period;
+  }
+#endif
   return audio_client3->InitializeSharedAudioStream(flags, min_period,
                                                     mix_format, NULL);
 }
